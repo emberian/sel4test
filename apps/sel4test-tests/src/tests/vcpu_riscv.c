@@ -435,4 +435,118 @@ static int test_more_vspaces_than_vmids(env_t env)
 }
 DEFINE_TEST(VSPACE0101, "RISC-V H: more VSpaces than hardware VMIDs", test_more_vspaces_than_vmids, true)
 
+/* VSPACE0102: the root of a VSpace (Sv39x4) has 2048 entries, as the hart
+ * walks it, and a thread's addresses go up to seL4_UserTop (2^41 less a
+ * page). Probe pages at addresses that agree in the low nine bits of their
+ * root index (and at the last page below seL4_UserTop) are distinct
+ * mappings in one VSpace; unmapping uses the address a frame or page table
+ * cap holds, all 41 bits of it. */
+#define TOP_PROBES 3
+static const seL4_Word top_probe_vaddr[TOP_PROBES] = {
+    VMID_PROBE_VADDR,                       /* root index 0 */
+    VMID_PROBE_VADDR + BIT(39),             /* root index 512 */
+    seL4_UserTop - BIT(seL4_PageBits),      /* root index 2047 */
+};
+
+static int run_probe(env_t env, helper_thread_t *helper, seL4_CPtr fault_ep, seL4_CPtr reply,
+                     seL4_Word vaddr, seL4_Word *a0)
+{
+    seL4_UserContext regs = {0};
+    regs.pc = vaddr;
+    int error = seL4_TCB_WriteRegisters(get_helper_tcb(helper), true, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+    test_eq(error, seL4_NoError);
+    seL4_MessageInfo_t tag = api_recv(fault_ep, NULL, reply);
+    if (seL4_MessageInfo_get_label(tag) != seL4_Fault_UserException) {
+        *a0 = 0;
+        return seL4_MessageInfo_get_label(tag);
+    }
+    test_eq(seL4_GetMR(seL4_UserException_FaultIP), vaddr + 8);
+    error = seL4_TCB_ReadRegisters(get_helper_tcb(helper), false, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+    test_eq(error, seL4_NoError);
+    *a0 = regs.a0;
+    return seL4_Fault_UserException;
+}
+
+static int test_vspace_top(env_t env)
+{
+    helper_thread_t helper;
+    seL4_CPtr fault_ep = vka_alloc_endpoint_leaky(&env->vka);
+    seL4_CPtr reply = vka_alloc_reply_leaky(&env->vka);
+    seL4_Word guard = seL4_WordBits - env->cspace_size_bits;
+    vka_object_t root, pt[TOP_PROBES][2], extra_pt;
+    cspacepath_t frame[TOP_PROBES];
+    seL4_Word a0;
+    int error;
+
+    error = vka_alloc_vspace_root(&env->vka, &root);
+    test_eq(error, 0);
+    error = seL4_RISCV_ASIDPool_Assign(env->asid_pool, root.cptr);
+    test_eq(error, seL4_NoError);
+
+    for (int k = 0; k < TOP_PROBES; k++) {
+        seL4_Word *page = vspace_new_pages(&env->vspace, seL4_AllRights, 1, seL4_PageBits);
+        test_assert(page != NULL);
+        memcpy(page, vmid_probe, vmid_probe_end - vmid_probe);
+        page[8] = 0x70bc0de00 + k;
+        cspacepath_t src;
+        vka_cspace_make_path(&env->vka, vspace_get_cap(&env->vspace, page), &src);
+        error = vka_cspace_alloc_path(&env->vka, &frame[k]);
+        test_eq(error, 0);
+        error = vka_cnode_copy(&frame[k], &src, seL4_AllRights);
+        test_eq(error, seL4_NoError);
+        for (int l = 0; l < 2; l++) {
+            error = vka_alloc_page_table(&env->vka, &pt[k][l]);
+            test_eq(error, 0);
+            error = seL4_RISCV_PageTable_Map(pt[k][l].cptr, root.cptr, top_probe_vaddr[k],
+                                             seL4_RISCV_Default_VMAttributes);
+            test_eq(error, seL4_NoError);
+        }
+        error = seL4_RISCV_Page_Map(frame[k].capPtr, root.cptr, top_probe_vaddr[k], seL4_AllRights,
+                                    seL4_RISCV_Default_VMAttributes);
+        test_eq(error, seL4_NoError);
+    }
+
+    /* nothing maps at or above seL4_UserTop */
+    error = vka_alloc_page_table(&env->vka, &extra_pt);
+    test_eq(error, 0);
+    error = seL4_RISCV_PageTable_Map(extra_pt.cptr, root.cptr, seL4_UserTop, seL4_RISCV_Default_VMAttributes);
+    test_eq(error, seL4_InvalidArgument);
+    error = seL4_RISCV_PageTable_Map(extra_pt.cptr, root.cptr, BIT(41), seL4_RISCV_Default_VMAttributes);
+    test_eq(error, seL4_InvalidArgument);
+
+    create_helper_thread(env, &helper);
+    error = api_tcb_set_space(get_helper_tcb(&helper), fault_ep, env->cspace_root,
+                              api_make_guard_skip_word(guard), root.cptr, seL4_NilData);
+    test_eq(error, seL4_NoError);
+    for (int k = 0; k < TOP_PROBES; k++) {
+        test_eq(run_probe(env, &helper, fault_ep, reply, top_probe_vaddr[k], &a0), seL4_Fault_UserException);
+        test_eq(a0, (seL4_Word)(0x70bc0de00 + k));
+    }
+
+    /* the last page goes with its frame cap's address, the page tables at
+     * root index 512 with theirs; the page at root index 0 stays */
+    error = seL4_RISCV_Page_Unmap(frame[2].capPtr);
+    test_eq(error, seL4_NoError);
+    test_eq(run_probe(env, &helper, fault_ep, reply, top_probe_vaddr[2], &a0), seL4_Fault_VMFault);
+    error = seL4_RISCV_PageTable_Unmap(pt[1][0].cptr);
+    test_eq(error, seL4_NoError);
+    test_eq(run_probe(env, &helper, fault_ep, reply, top_probe_vaddr[1], &a0), seL4_Fault_VMFault);
+    test_eq(run_probe(env, &helper, fault_ep, reply, top_probe_vaddr[0], &a0), seL4_Fault_UserException);
+    test_eq(a0, (seL4_Word)0x70bc0de00);
+    cleanup_helper(env, &helper);
+
+    vka_free_object(&env->vka, &root);
+    vka_free_object(&env->vka, &extra_pt);
+    for (int k = 0; k < TOP_PROBES; k++) {
+        for (int l = 0; l < 2; l++) {
+            vka_free_object(&env->vka, &pt[k][l]);
+        }
+        error = vka_cnode_delete(&frame[k]);
+        test_eq(error, seL4_NoError);
+        vka_cspace_free(&env->vka, frame[k].capPtr);
+    }
+    return sel4test_get_result();
+}
+DEFINE_TEST(VSPACE0102, "RISC-V H: the VSpace root has 2048 entries, up to seL4_UserTop", test_vspace_top, true)
+
 #endif /* CONFIG_RISCV_HYPERVISOR_SUPPORT */
