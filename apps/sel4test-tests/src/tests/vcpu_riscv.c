@@ -13,6 +13,7 @@
 #include <sel4test-driver/gen_config.h>
 #include <sel4/sel4.h>
 #include <vka/object.h>
+#include <vka/capops.h>
 #include <utils/util.h>
 
 #include "../helpers.h"
@@ -235,5 +236,70 @@ static int test_vcpu_guest(env_t env)
 }
 DEFINE_TEST(VCPU0102, "RISC-V guest in VS-mode: vCPU faults, state per vCPU, deletion",
             test_vcpu_guest, true)
+
+/* With the hypervisor extension a VSpace root is its own object and cap type,
+ * as on AArch64: it is what an ASID pool takes and what pages and page tables
+ * are mapped into, and a page table is neither. */
+static int test_vspace_root_cap(env_t env)
+{
+    vka_object_t vspace, pt, pt2;
+    cspacepath_t src, dst;
+    int error;
+
+    error = vka_alloc_vspace_root(&env->vka, &vspace);
+    test_eq(error, 0);
+    error = vka_alloc_page_table(&env->vka, &pt);
+    test_eq(error, 0);
+    error = vka_alloc_page_table(&env->vka, &pt2);
+    test_eq(error, 0);
+    vka_cspace_make_path(&env->vka, vspace.cptr, &src);
+    error = vka_cspace_alloc_path(&env->vka, &dst);
+    test_eq(error, 0);
+
+    /* a root without an ASID cannot be copied, and nothing maps into it */
+    error = vka_cnode_copy(&dst, &src, seL4_AllRights);
+    test_eq(error, seL4_IllegalOperation);
+    error = seL4_RISCV_PageTable_Map(pt.cptr, vspace.cptr, 0x40000000, seL4_RISCV_Default_VMAttributes);
+    test_eq(error, seL4_InvalidCapability);
+
+    /* a page table is not a VSpace root */
+    error = seL4_RISCV_ASIDPool_Assign(env->asid_pool, pt.cptr);
+    test_eq(error, seL4_InvalidCapability);
+    error = seL4_RISCV_ASIDPool_Assign(env->asid_pool, vspace.cptr);
+    test_eq(error, seL4_NoError);
+    error = seL4_RISCV_ASIDPool_Assign(env->asid_pool, vspace.cptr);
+    test_eq(error, seL4_InvalidCapability);
+    error = vka_cnode_copy(&dst, &src, seL4_AllRights);
+    test_eq(error, seL4_NoError);
+
+    /* a VSpace root is not a page table: it has no invocations */
+    error = seL4_RISCV_PageTable_Map(vspace.cptr, vspace.cptr, 0x40000000, seL4_RISCV_Default_VMAttributes);
+    test_eq(error, seL4_IllegalOperation);
+    error = seL4_RISCV_PageTable_Unmap(vspace.cptr);
+    test_eq(error, seL4_IllegalOperation);
+
+    /* page tables map into the root, through either cap to it, and not into
+     * one another */
+    error = seL4_RISCV_PageTable_Map(pt.cptr, dst.capPtr, 0x40000000, seL4_RISCV_Default_VMAttributes);
+    test_eq(error, seL4_NoError);
+    error = seL4_RISCV_PageTable_Map(pt2.cptr, pt.cptr, 0x40000000, seL4_RISCV_Default_VMAttributes);
+    test_eq(error, seL4_InvalidCapability);
+    error = seL4_RISCV_PageTable_Map(pt2.cptr, vspace.cptr, 0x40000000, seL4_RISCV_Default_VMAttributes);
+    test_eq(error, seL4_NoError);
+
+    /* the root goes with its last cap; its page tables then unmap */
+    error = vka_cnode_delete(&dst);
+    test_eq(error, seL4_NoError);
+    vka_free_object(&env->vka, &vspace);
+    error = seL4_RISCV_PageTable_Unmap(pt2.cptr);
+    test_eq(error, seL4_NoError);
+    error = seL4_RISCV_PageTable_Unmap(pt.cptr);
+    test_eq(error, seL4_NoError);
+    vka_free_object(&env->vka, &pt2);
+    vka_free_object(&env->vka, &pt);
+    vka_cspace_free(&env->vka, dst.capPtr);
+    return sel4test_get_result();
+}
+DEFINE_TEST(VSPACE0100, "RISC-V H: the VSpace root is its own cap type", test_vspace_root_cap, true)
 
 #endif /* CONFIG_RISCV_HYPERVISOR_SUPPORT */
