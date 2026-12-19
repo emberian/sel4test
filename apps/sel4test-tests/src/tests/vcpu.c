@@ -23,21 +23,40 @@ int test_vcpu_inject_without_tcb(env_t env)
     return sel4test_get_result();
 }
 DEFINE_TEST(VCPU0001, "Inject IRQ without TCB associated with vCPU", test_vcpu_inject_without_tcb, true)
+#endif
 
+#if defined(CONFIG_ARM_HYPERVISOR_SUPPORT) || defined(CONFIG_RISCV_HYPERVISOR_SUPPORT)
 /*
- * Status register (SPSR/CPSR) mode bit access for the tests below. The mode
- * field is in bits [4:0] on both AArch64 and AArch32.
+ * Status register mode bit access for the tests below. On ARM the mode field
+ * of SPSR/CPSR is in bits [4:0] on both AArch64 and AArch32, the third word
+ * of seL4_UserContext. On RISC-V the privilege is sstatus.SPP (VS-mode when
+ * set), the 17th word (the last frame register).
  */
-#ifdef CONFIG_ARCH_AARCH64
+#if defined(CONFIG_ARCH_AARCH64)
 #define MODE_REG  spsr
 #define MODE_PRIV 5     /* EL1h */
 #define MODE_USER 0     /* EL0 */
-#else
+#define MODE_MASK 0x1f
+#define MODE_WORDS 3
+#elif defined(CONFIG_ARCH_ARM)
 #define MODE_REG  cpsr
 #define MODE_PRIV 0x13  /* SVC */
 #define MODE_USER 0x10  /* USR */
-#endif
 #define MODE_MASK 0x1f
+#define MODE_WORDS 3
+#else
+#define MODE_REG  sstatus
+#define MODE_PRIV 0x100 /* SPP: VS-mode */
+#define MODE_USER 0     /* VU-mode */
+#define MODE_MASK 0x100
+#define MODE_WORDS 17
+#endif
+
+#ifdef CONFIG_ARCH_ARM
+#define vcpu_set_tcb seL4_ARM_VCPU_SetTCB
+#else
+#define vcpu_set_tcb seL4_RISCV_VCPU_SetTCB
+#endif
 
 /* Set privileged mode in the status register of tcb */
 static int set_priv_mode(env_t env, seL4_CPtr tcb)
@@ -46,7 +65,7 @@ static int set_priv_mode(env_t env, seL4_CPtr tcb)
     int error;
 
     regs.MODE_REG = MODE_PRIV;
-    error = seL4_TCB_WriteRegisters(tcb, 0, 0, 3, &regs);
+    error = seL4_TCB_WriteRegisters(tcb, 0, 0, MODE_WORDS, &regs);
     test_eq(error, seL4_NoError);
 
     return sel4test_get_result();
@@ -58,7 +77,7 @@ static int check_user_mode(env_t env, seL4_CPtr tcb)
     seL4_UserContext regs = {0};
     int error;
 
-    error = seL4_TCB_ReadRegisters(tcb, 0, 0, 3, &regs);
+    error = seL4_TCB_ReadRegisters(tcb, 0, 0, MODE_WORDS, &regs);
     test_eq(error, seL4_NoError);
     test_eq(regs.MODE_REG & MODE_MASK, (seL4_Word)MODE_USER);
 
@@ -73,7 +92,7 @@ static int set_and_check_priv_mode(env_t env, seL4_CPtr tcb)
 
     error = set_priv_mode(env, tcb);
     test_eq(error, SUCCESS);
-    error = seL4_TCB_ReadRegisters(tcb, 0, 0, 3, &regs);
+    error = seL4_TCB_ReadRegisters(tcb, 0, 0, MODE_WORDS, &regs);
     test_eq(error, seL4_NoError);
     test_eq(regs.MODE_REG & MODE_MASK, (seL4_Word)MODE_PRIV);
 
@@ -103,7 +122,7 @@ int test_copyregisters_sanitise(env_t env)
     error = check_user_mode(env, src.cptr);
     test_eq(error, SUCCESS);
 
-    error = seL4_ARM_VCPU_SetTCB(vcpu.cptr, src.cptr);
+    error = vcpu_set_tcb(vcpu.cptr, src.cptr);
     test_eq(error, seL4_NoError);
 
     /* src now has a VCPU, so WriteRegisters allows setting privileged mode. */
@@ -142,13 +161,13 @@ int test_dissociate_sanitise(env_t env)
     test_eq(error, 0);
 
     /* Associate the VCPU with tcb1 and set tcb1 to privileged mode. */
-    error = seL4_ARM_VCPU_SetTCB(vcpu.cptr, tcb1.cptr);
+    error = vcpu_set_tcb(vcpu.cptr, tcb1.cptr);
     test_eq(error, seL4_NoError);
     error = set_and_check_priv_mode(env, tcb1.cptr);
     test_eq(error, SUCCESS);
 
     /* Moving the VCPU to tcb2 dissociates it from tcb1, which must sanitise tcb1. */
-    error = seL4_ARM_VCPU_SetTCB(vcpu.cptr, tcb2.cptr);
+    error = vcpu_set_tcb(vcpu.cptr, tcb2.cptr);
     test_eq(error, seL4_NoError);
     error = check_user_mode(env, tcb1.cptr);
     test_eq(error, SUCCESS);
