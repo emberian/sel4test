@@ -26,6 +26,7 @@
 #define INSN_WFI                0x10500073
 #define INSN_CSRR_T0_SSTATUS    0x100022f3
 #define SSTATUS_FS_INITIAL      0x2000
+#define SSTATUS_SPP             0x100
 
 /* The guest: a0 = result buffer, a1 = a 64-byte-aligned block to zero.
  * result[0] = sscratch, result[1] = sstatus, result[2] = stimecmp, then WFI
@@ -33,8 +34,8 @@
  * henvcfg.CBZE), ecall (a VS ecall fault). */
 extern char vcpu_guest[];
 /* An sstatus read in VU-mode is a virtual-instruction exception: a vCPU
- * fault for a guest in VU-mode (its VMM decides), an illegal instruction for
- * a thread without a vCPU. */
+ * fault for a thread with a vCPU (its VMM decides), an illegal instruction
+ * for a thread without one. */
 extern char vcpu_native_csr[];
 asm(
     "    .text\n"
@@ -93,14 +94,6 @@ static int test_vcpu_regs(env_t env)
     test_eq(error, seL4_NoError);
     test_eq(read_vcpu_reg(vcpu.cptr, seL4_VCPUReg_TIMECMP), (seL4_Word)12345);
 
-    /* the guest's privilege: VS for a new vCPU, kept while unbound */
-    test_eq(read_vcpu_reg(vcpu.cptr, seL4_VCPUReg_PRIV), (seL4_Word)1);
-    error = seL4_RISCV_VCPU_WriteRegs(vcpu.cptr, seL4_VCPUReg_PRIV, 2);
-    test_eq(error, seL4_InvalidArgument);
-    error = seL4_RISCV_VCPU_WriteRegs(vcpu.cptr, seL4_VCPUReg_PRIV, 0);
-    test_eq(error, seL4_NoError);
-    test_eq(read_vcpu_reg(vcpu.cptr, seL4_VCPUReg_PRIV), (seL4_Word)0);
-
     error = seL4_RISCV_VCPU_WriteRegs(vcpu.cptr, seL4_VCPUReg_Num, 0);
     test_eq(error, seL4_InvalidArgument);
 
@@ -108,6 +101,27 @@ static int test_vcpu_regs(env_t env)
     return sel4test_get_result();
 }
 DEFINE_TEST(VCPU0101, "RISC-V vCPU registers keep what the hardware would", test_vcpu_regs, true)
+
+/* A thread's privilege is sstatus.SPP in its user context: VS-mode when set,
+ * which the kernel grants only to a thread with a vCPU. */
+static int set_privilege(seL4_CPtr tcb, bool supervisor)
+{
+    seL4_UserContext regs;
+    int error = seL4_TCB_ReadRegisters(tcb, false, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+    if (error) {
+        return error;
+    }
+    regs.sstatus = supervisor ? SSTATUS_SPP : 0;
+    return seL4_TCB_WriteRegisters(tcb, false, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+}
+
+static bool in_supervisor(seL4_CPtr tcb)
+{
+    seL4_UserContext regs;
+    int error = seL4_TCB_ReadRegisters(tcb, false, 0, sizeof(regs) / sizeof(seL4_Word), &regs);
+    assert(error == seL4_NoError);
+    return (regs.sstatus & SSTATUS_SPP) != 0;
+}
 
 /* Advance the faulting thread past its 4-byte instruction and resume it. */
 static int skip_and_reply(env_t env, seL4_CPtr tcb, seL4_CPtr reply)
@@ -122,9 +136,9 @@ static int skip_and_reply(env_t env, seL4_CPtr tcb, seL4_CPtr reply)
     return sel4test_get_result();
 }
 
-/* Start helper i bound to vcpu, with sscratch = tag, and run it to its VS
- * ecall: check the WFI fault on the way. Returns with the helper blocked on
- * its ecall fault. */
+/* Start helper i bound to vcpu in VS-mode, with sscratch = tag, and run it to
+ * its VS ecall: check the WFI fault on the way. Returns with the helper
+ * blocked on its ecall fault. */
 static int run_guest(env_t env, helper_thread_t *helper, seL4_CPtr vcpu, seL4_CPtr fault_ep,
                      seL4_CPtr reply, int i, seL4_Word tag)
 {
@@ -141,18 +155,31 @@ static int run_guest(env_t env, helper_thread_t *helper, seL4_CPtr vcpu, seL4_CP
     test_eq(error, seL4_NoError);
     error = seL4_RISCV_VCPU_WriteRegs(vcpu, seL4_VCPUReg_SSTATUS, SSTATUS_FS_INITIAL);
     test_eq(error, seL4_NoError);
+
+    /* without a vCPU a thread cannot be put in VS-mode */
+    error = set_privilege(get_helper_tcb(helper), true);
+    test_eq(error, seL4_NoError);
+    test_assert(!in_supervisor(get_helper_tcb(helper)));
+
+    /* binding a vCPU does not change the thread's mode */
     error = seL4_RISCV_VCPU_SetTCB(vcpu, get_helper_tcb(helper));
     test_eq(error, seL4_NoError);
+    test_assert(!in_supervisor(get_helper_tcb(helper)));
 
+    /* The helper has a lower priority than this thread: it first runs when
+     * this thread waits for its fault, by then in VS-mode. */
     memset(guest_block[i], 0xa5, sizeof(guest_block[i]));
     start_helper(env, helper, (helper_fn_t) vcpu_guest, (seL4_Word) guest_result[i],
                  (seL4_Word) guest_block[i], 0, 0);
+    error = set_privilege(get_helper_tcb(helper), true);
+    test_eq(error, seL4_NoError);
+    test_assert(in_supervisor(get_helper_tcb(helper)));
 
     tag_info = api_recv(fault_ep, NULL, reply);
     test_eq(seL4_MessageInfo_get_label(tag_info), (seL4_Word) seL4_Fault_VCPUFault);
     test_eq(seL4_GetMR(seL4_VCPUFault_Cause), (seL4_Word) CAUSE_VIRTUAL_INST);
     test_eq(seL4_GetMR(seL4_VCPUFault_Data), (seL4_Word) INSN_WFI);
-    test_eq(read_vcpu_reg(vcpu, seL4_VCPUReg_PRIV), (seL4_Word)1);
+    test_assert(in_supervisor(get_helper_tcb(helper)));
     error = skip_and_reply(env, get_helper_tcb(helper), reply);
     test_eq(error, SUCCESS);
 
@@ -170,7 +197,7 @@ static int run_guest(env_t env, helper_thread_t *helper, seL4_CPtr vcpu, seL4_CP
     return sel4test_get_result();
 }
 
-/* VCPU0102: a thread bound to a vCPU runs in VS-mode on that vCPU's state;
+/* VCPU0102: a thread bound to a vCPU and put in VS-mode runs on that vCPU's state;
  * WFI and VS ecalls come to its fault handler as vCPU faults (WFI with the
  * instruction from stval), cbo.zero executes; two vCPUs keep their own
  * state across switches; deleting a vCPU leaves its thread in VU-mode. */
@@ -197,12 +224,11 @@ static int test_vcpu_guest(env_t env)
     /* Put the second guest in VU-mode: its sstatus read is a vCPU fault
      * carrying the instruction, and it is still in VU-mode there. */
     seL4_UserContext regs;
-    error = seL4_RISCV_VCPU_WriteRegs(vcpu[1].cptr, seL4_VCPUReg_PRIV, 0);
-    test_eq(error, seL4_NoError);
     error = seL4_TCB_ReadRegisters(get_helper_tcb(&helper[1]), false, 0,
                                    sizeof(regs) / sizeof(seL4_Word), &regs);
     test_eq(error, seL4_NoError);
     regs.pc = (seL4_Word) vcpu_native_csr;
+    regs.sstatus = 0;
     error = seL4_TCB_WriteRegisters(get_helper_tcb(&helper[1]), false, 0,
                                     sizeof(regs) / sizeof(seL4_Word), &regs);
     test_eq(error, seL4_NoError);
@@ -211,12 +237,13 @@ static int test_vcpu_guest(env_t env)
     test_eq(seL4_MessageInfo_get_label(tag_info), (seL4_Word) seL4_Fault_VCPUFault);
     test_eq(seL4_GetMR(seL4_VCPUFault_Cause), (seL4_Word) CAUSE_VIRTUAL_INST);
     test_eq(seL4_GetMR(seL4_VCPUFault_Data), (seL4_Word) INSN_CSRR_T0_SSTATUS);
-    test_eq(read_vcpu_reg(vcpu[1].cptr, seL4_VCPUReg_PRIV), (seL4_Word)0);
+    test_assert(!in_supervisor(get_helper_tcb(&helper[1])));
     /* the first guest, last seen at its VS ecall, is still in VS-mode */
-    test_eq(read_vcpu_reg(vcpu[0].cptr, seL4_VCPUReg_PRIV), (seL4_Word)1);
+    test_assert(in_supervisor(get_helper_tcb(&helper[0])));
 
-    /* Delete vcpu[0]: helper[0] runs in VU-mode from now on. */
+    /* Delete vcpu[0]: helper[0] is in VU-mode from now on. */
     vka_free_object(&env->vka, &vcpu[0]);
+    test_assert(!in_supervisor(get_helper_tcb(&helper[0])));
     error = seL4_TCB_ReadRegisters(get_helper_tcb(&helper[0]), false, 0,
                                    sizeof(regs) / sizeof(seL4_Word), &regs);
     test_eq(error, seL4_NoError);
