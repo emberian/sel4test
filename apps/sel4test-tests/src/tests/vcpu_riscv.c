@@ -14,6 +14,7 @@
 #include <sel4/sel4.h>
 #include <vka/object.h>
 #include <vka/capops.h>
+#include <vspace/vspace.h>
 #include <utils/util.h>
 
 #include "../helpers.h"
@@ -328,5 +329,110 @@ static int test_vspace_root_cap(env_t env)
     return sel4test_get_result();
 }
 DEFINE_TEST(VSPACE0100, "RISC-V H: the VSpace root is its own cap type", test_vspace_root_cap, true)
+
+/* A page of code that is its own data: it loads the word at offset 64 of the
+ * page it runs in and stops at an illegal instruction. */
+extern char vmid_probe[], vmid_probe_end[];
+asm(
+    "    .text\n"
+    "    .align 2\n"
+    "    .option push\n"
+    "    .option norvc\n"
+    "    .global vmid_probe\n"
+    "vmid_probe:\n"
+    "    auipc t0, 0\n"
+    "    ld a0, 64(t0)\n"
+    "    .word 0\n"
+    "    .global vmid_probe_end\n"
+    "vmid_probe_end:\n"
+    "    .option pop\n"
+);
+
+#define VMID_VSPACES        264
+#define VMID_PROBE_VADDR    0x10000000ul
+
+static vka_object_t vmid_root[VMID_VSPACES], vmid_pt[VMID_VSPACES][2];
+static cspacepath_t vmid_frame[VMID_VSPACES];
+
+/* VSPACE0101: the kernel tags the translations of a VSpace with a hardware
+ * VMID, has at most 255 of them, and takes one from another VSpace when all
+ * are in use. One thread runs in more VSpaces than that, twice over; the
+ * same address is one of two pages in alternate VSpaces, and in each the
+ * thread must read the page of that VSpace. */
+static int test_more_vspaces_than_vmids(env_t env)
+{
+    helper_thread_t helper;
+    seL4_CPtr fault_ep = vka_alloc_endpoint_leaky(&env->vka);
+    seL4_CPtr reply = vka_alloc_reply_leaky(&env->vka);
+    seL4_Word guard = seL4_WordBits - env->cspace_size_bits;
+    seL4_Word *page[2];
+    cspacepath_t src[2];
+    int error;
+
+    for (int k = 0; k < 2; k++) {
+        page[k] = vspace_new_pages(&env->vspace, seL4_AllRights, 1, seL4_PageBits);
+        test_assert(page[k] != NULL);
+        memcpy(page[k], vmid_probe, vmid_probe_end - vmid_probe);
+        page[k][8] = 0x5ca7c0de00 + k;
+        vka_cspace_make_path(&env->vka, vspace_get_cap(&env->vspace, page[k]), &src[k]);
+    }
+
+    for (int i = 0; i < VMID_VSPACES; i++) {
+        error = vka_alloc_vspace_root(&env->vka, &vmid_root[i]);
+        test_eq(error, 0);
+        error = seL4_RISCV_ASIDPool_Assign(env->asid_pool, vmid_root[i].cptr);
+        test_eq(error, seL4_NoError);
+        for (int l = 0; l < 2; l++) {
+            error = vka_alloc_page_table(&env->vka, &vmid_pt[i][l]);
+            test_eq(error, 0);
+            error = seL4_RISCV_PageTable_Map(vmid_pt[i][l].cptr, vmid_root[i].cptr, VMID_PROBE_VADDR,
+                                             seL4_RISCV_Default_VMAttributes);
+            test_eq(error, seL4_NoError);
+        }
+        error = vka_cspace_alloc_path(&env->vka, &vmid_frame[i]);
+        test_eq(error, 0);
+        error = vka_cnode_copy(&vmid_frame[i], &src[i % 2], seL4_AllRights);
+        test_eq(error, seL4_NoError);
+        error = seL4_RISCV_Page_Map(vmid_frame[i].capPtr, vmid_root[i].cptr, VMID_PROBE_VADDR, seL4_AllRights,
+                                    seL4_RISCV_Default_VMAttributes);
+        test_eq(error, seL4_NoError);
+    }
+
+    create_helper_thread(env, &helper);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < VMID_VSPACES; i++) {
+            seL4_UserContext regs = {0};
+            error = api_tcb_set_space(get_helper_tcb(&helper), fault_ep, env->cspace_root,
+                                      api_make_guard_skip_word(guard), vmid_root[i].cptr, seL4_NilData);
+            test_eq(error, seL4_NoError);
+            regs.pc = VMID_PROBE_VADDR;
+            error = seL4_TCB_WriteRegisters(get_helper_tcb(&helper), true, 0,
+                                            sizeof(regs) / sizeof(seL4_Word), &regs);
+            test_eq(error, seL4_NoError);
+
+            seL4_MessageInfo_t tag = api_recv(fault_ep, NULL, reply);
+            test_eq(seL4_MessageInfo_get_label(tag), (seL4_Word) seL4_Fault_UserException);
+            test_eq(seL4_GetMR(seL4_UserException_FaultIP), (seL4_Word)(VMID_PROBE_VADDR + 8));
+            error = seL4_TCB_ReadRegisters(get_helper_tcb(&helper), false, 0,
+                                           sizeof(regs) / sizeof(seL4_Word), &regs);
+            test_eq(error, seL4_NoError);
+            test_eq(regs.a0, (seL4_Word)(0x5ca7c0de00 + i % 2));
+        }
+    }
+    cleanup_helper(env, &helper);
+
+    /* deleting a VSpace frees its VMID */
+    for (int i = 0; i < VMID_VSPACES; i++) {
+        vka_free_object(&env->vka, &vmid_root[i]);
+        for (int l = 0; l < 2; l++) {
+            vka_free_object(&env->vka, &vmid_pt[i][l]);
+        }
+        error = vka_cnode_delete(&vmid_frame[i]);
+        test_eq(error, seL4_NoError);
+        vka_cspace_free(&env->vka, vmid_frame[i].capPtr);
+    }
+    return sel4test_get_result();
+}
+DEFINE_TEST(VSPACE0101, "RISC-V H: more VSpaces than hardware VMIDs", test_more_vspaces_than_vmids, true)
 
 #endif /* CONFIG_RISCV_HYPERVISOR_SUPPORT */
